@@ -51,6 +51,11 @@ runs:
         trivy image --quiet --scanners vuln --severity CRITICAL,HIGH --format json \
           "${ignore[@]}" --output "$out/full.json" "$IMAGE"
         report=$(trivy convert --format table --table-mode detailed "$out/full.json" 2>/dev/null)
+        # A step summary over 1 MiB is dropped whole; keep the totals and point to the artifact.
+        if (( ${#report} > 900000 )); then
+          report="$(grep -E '^Total:|^[^ │┌├└=].*\)$' <<<"$report")
+        (full table too long for the summary: see the trivy-* artifact)"
+        fi
         { echo "### Trivy: \`$IMAGE\`"; echo '```'; echo "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
         # The artifact keeps Trivy's schema minus the prose, so it stays small and
         # `trivy convert` still reads it.
