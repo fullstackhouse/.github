@@ -39,17 +39,27 @@ A step in the job that builds or pushes the image. It fails only on a CRITICAL w
 available, and puts the rest in the job summary. Accept a finding in `.trivyignore.yaml`
 with `expired_at` and `statement`.
 
+It also uploads the artifact `trivy-<image name>` (`trivy.json`: CRITICAL/HIGH in Trivy's
+schema; `meta.json`: `image`, `digest`, `shipped`, `sha`, `ref`; kept 90 days), which the
+weekly security sweep reads. Set `shipped: false` on an image that never reaches users (a dev
+build); the sweep only chases shipped ones. Two scans in one run need different image names.
+On a public repo it also uploads SARIF to code scanning: grant `security-events: write`.
+
 ```yaml
 - uses: fullstackhouse/.github/actions/trivy-image@<sha> # main
   with:
     image: ghcr.io/fullstackhouse/app:${{ github.sha }}
+    # shipped: false   # dev builds only
 ```
 
 ## Scorecard: `.github/workflows/scorecard.yml`
 
-Monthly OpenSSF Scorecard, written to the job summary. Call it from a `schedule` and
+Monthly OpenSSF Scorecard, written to the job summary and the artifact `scorecard`
+(`scorecard.json`, 90 days) for the security sweep. Call it from a `schedule` and
 `workflow_dispatch` workflow on the default branch (Scorecard refuses other branches), with
 `permissions: { contents: read, actions: read, checks: read, issues: read, pull-requests: read }`.
+The job runs with exactly what the caller grants; a public repo adds `security-events: write`
+and gets the results in code scanning too.
 
 All tools are pinned by checksum or image digest. `trivy-selftest.yml` proves the image scan
 fails on `node:18.0.0` and passes on distroless whenever the action changes.
