@@ -21,11 +21,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
-        with:
-          results_file: scorecard.json
-          results_format: json
-          publish_results: false
+      # ossf/scorecard-action pulls its image by tag (action.yaml `image: docker://...:v2.6.0`),
+      # so pinning the action SHA doesn't pin the code that runs. Run the image by digest
+      # instead; the INPUT_* env vars are the action's inputs. Bump tag and digest together.
+      - uses: docker://ghcr.io/ossf/scorecard-action@sha256:7f092e5a4a363af001cca6cdb04f111e212173ba602336104394e7febc2c6e48 # v2.6.0
+        env:
+          INPUT_RESULTS_FILE: scorecard.json
+          INPUT_RESULTS_FORMAT: json
+          INPUT_PUBLISH_RESULTS: "false"
+          INPUT_FILE_MODE: archive
+          INPUT_REPO_TOKEN: ${{ github.token }}
+          INPUT_INTERNAL_DEFAULT_TOKEN: ${{ github.token }}
       - name: Summary
         run: |
           set -euo pipefail
