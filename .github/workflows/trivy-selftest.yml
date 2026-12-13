@@ -1,7 +1,8 @@
 name: trivy-selftest
 
 # Proves the trivy-image action fails on a known-bad image and passes on a clean one
-# (never-trust-a-green-check). Runs whenever the action changes.
+# (never-trust-a-green-check), and that both leave the artifact the security sweep reads.
+# Runs whenever the action changes.
 on:
   pull_request:
     paths:
@@ -16,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest # github-runner: public repo, free hosted minutes; runs only when the action changes
     permissions:
       contents: read
+      security-events: write # this repo is public, so the action uploads SARIF
     strategy:
       fail-fast: false
       matrix:
@@ -40,3 +42,21 @@ jobs:
         run: |
           echo "trivy on ${{ matrix.image }}: $GOT (want $WANT)"
           [[ "$GOT" == "$WANT" ]]
+
+  artifact:
+    needs: scan
+    runs-on: ubuntu-latest # github-runner: as above
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: trivy-*
+      - name: Artifacts hold the findings
+        run: |
+          set -euo pipefail
+          ls -R
+          # node:18.0.0 (debian 11.3) ships CVE-2022-1292 in openssl (HIGH, fixed in 1.1.1n-0+deb11u2).
+          jq -e '[.Results[].Vulnerabilities[]? | select(.VulnerabilityID == "CVE-2022-1292" and .PkgName == "openssl")] | length > 0' trivy-node/trivy.json
+          jq -e '.shipped == true and (.digest | startswith("node@sha256:"))' trivy-node/meta.json
+          jq -e '[.Results[]?.Vulnerabilities[]?] | length == 0' trivy-static-debian12/trivy.json
+          jq -e '.shipped == true' trivy-static-debian12/meta.json

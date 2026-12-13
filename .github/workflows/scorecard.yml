@@ -1,22 +1,22 @@
 # Reusable OpenSSF Scorecard run (security roadmap CI5). The score is the number CI2/CI3
-# should move. Results go to the job summary; uploading SARIF to code scanning needs GHAS
-# on private repos (SPEC-021 KDD 14). Caller: a monthly schedule + workflow_dispatch job with `uses: fullstackhouse/.github/.github/workflows/scorecard.yml@<sha>` and the same permissions.
+# should move. Results go to the job summary and to the artifact `scorecard` (scorecard.json,
+# 90 days), which the weekly security sweep reads (fsh-monorepo SPEC-059). On public repos the
+# results also go to code scanning as SARIF; private repos would need GitHub Code Security.
+#
+# Caller: a monthly schedule + workflow_dispatch job with
+# `uses: fullstackhouse/.github/.github/workflows/scorecard.yml@<sha>` and
+# `permissions: { contents: read, actions: read, checks: read, issues: read, pull-requests: read }`,
+# plus `security-events: write` on a public repo. The job takes its permissions from the caller
+# (no `permissions:` here), because a called job that asks for more than the caller grants
+# fails to start: declaring `security-events: write` here would break every private caller.
 name: scorecard
 
 on:
   workflow_call:
 
-permissions: {}
-
 jobs:
   scorecard:
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      contents: read
-      actions: read
-      checks: read
-      issues: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,3 +42,24 @@ jobs:
             echo "|---|---|---|"
             jq -r '.checks | sort_by(.score) | .[] | "| \(.name) | \(.score) | \(.reason) |"' scorecard.json
           } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorecard
+          path: scorecard.json
+          retention-days: 90
+          if-no-files-found: error
+      # Scorecard writes one format per run, so SARIF takes a second pass.
+      - if: github.event.repository.visibility == 'public'
+        uses: docker://ghcr.io/ossf/scorecard-action@sha256:7f092e5a4a363af001cca6cdb04f111e212173ba602336104394e7febc2c6e48 # v2.6.0
+        env:
+          INPUT_RESULTS_FILE: scorecard.sarif
+          INPUT_RESULTS_FORMAT: sarif
+          INPUT_PUBLISH_RESULTS: "false"
+          INPUT_FILE_MODE: archive
+          INPUT_REPO_TOKEN: ${{ github.token }}
+          INPUT_INTERNAL_DEFAULT_TOKEN: ${{ github.token }}
+      - if: github.event.repository.visibility == 'public'
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard

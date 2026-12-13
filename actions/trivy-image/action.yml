@@ -6,12 +6,19 @@
 # Fails only on a CRITICAL that has a fix available. HIGH and unfixed findings go to the
 # job summary. Accepted findings go in .trivyignore.yaml at the repo root, each with an
 # `expired_at` date and a `statement` saying why, so an exception can't outlive its excuse.
+#
+# Every run also uploads the artifact `trivy-<image name>` (trivy.json + meta.json, 90 days),
+# which the weekly security sweep reads (fsh-monorepo SPEC-059). On public repos the scan
+# also goes to code scanning as SARIF; that needs `security-events: write` on the job.
 name: trivy-image
 description: Scan a built container image with Trivy; fail on fixable CRITICALs.
 inputs:
   image:
     description: Image reference to scan (tag or digest).
     required: true
+  shipped:
+    description: "'false' for an image that never reaches users (a dev build). The sweep only chases findings in shipped images."
+    default: "true"
 runs:
   using: composite
   steps:
@@ -27,16 +34,65 @@ runs:
         echo "${TRIVY_SHA256}  ${tarball}" | sha256sum -c -
         tar -xzf "$tarball" trivy && sudo mv trivy /usr/local/bin/ && rm -f "$tarball"
     - name: Scan image
+      id: scan
       shell: bash
       env:
         IMAGE: ${{ inputs.image }}
+        SHIPPED: ${{ inputs.shipped }}
+        SHA: ${{ github.sha }}
+        REF: ${{ github.ref }}
+        VISIBILITY: ${{ github.event.repository.visibility }}
       run: |
         set -euo pipefail
+        [[ "$SHIPPED" == true || "$SHIPPED" == false ]] || { echo "::error::shipped must be 'true' or 'false', got '$SHIPPED'"; exit 1; }
         ignore=()
         [[ -f .trivyignore.yaml ]] && ignore=(--ignorefile .trivyignore.yaml)
-        report=$(mktemp)
-        trivy image --quiet --scanners vuln --severity CRITICAL,HIGH --format table --table-mode detailed \
-          "${ignore[@]}" "$IMAGE" > "$report" || true
-        { echo "### Trivy: \`$IMAGE\`"; echo '```'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-        trivy image --quiet --scanners vuln --severity CRITICAL --ignore-unfixed \
-          --exit-code 1 "${ignore[@]}" "$IMAGE"
+        out="$RUNNER_TEMP/trivy-scan" && rm -rf "$out" && mkdir -p "$out"
+        trivy image --quiet --scanners vuln --severity CRITICAL,HIGH --format json \
+          "${ignore[@]}" --output "$out/full.json" "$IMAGE"
+        report=$(trivy convert --format table --table-mode detailed "$out/full.json" 2>/dev/null)
+        # A step summary over 1 MiB is dropped whole; keep the totals and point to the artifact.
+        if (( ${#report} > 900000 )); then
+          report="$(grep -E '^Total:|^[^ │┌├└=].*\)$' <<<"$report")
+        (full table too long for the summary: see the trivy-* artifact)"
+        fi
+        { echo "### Trivy: \`$IMAGE\`"; echo '```'; echo "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        # The artifact keeps Trivy's schema minus the prose, so it stays small and
+        # `trivy convert` still reads it.
+        jq -c 'del(.Results[]?.Vulnerabilities[]? | (.Description, .References, .CVSS, .VendorSeverity,
+          .DataSource, .Layer, .CweIDs, .PkgIdentifier, .SeveritySource, .PublishedDate, .LastModifiedDate, .VendorIDs))' \
+          "$out/full.json" > "$out/trivy.json"
+        jq -n --arg image "$IMAGE" --argjson shipped "$SHIPPED" --arg sha "$SHA" --arg ref "$REF" \
+          --arg digest "$(jq -r '(.Metadata.RepoDigests // [])[0] // .Metadata.ImageID // ""' "$out/full.json")" \
+          '{image: $image, digest: $digest, shipped: $shipped, sha: $sha, ref: $ref}' > "$out/meta.json"
+        # Artifact names can't hold '/' or ':': keep the last path segment, drop tag and digest.
+        name="${IMAGE%%@*}"; name="${name##*/}"; name="${name%%:*}"
+        fixable=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" and (.FixedVersion // "") != "")] | length' "$out/full.json")
+        # Code scanning is free on public repos only; private ones would need GitHub Code Security.
+        if [[ "$VISIBILITY" == public ]]; then trivy convert --format sarif --output "$out/trivy.sarif" "$out/full.json"; fi
+        rm "$out/full.json"
+        { echo "dir=$out"; echo "name=trivy-$name"; echo "fixable_critical=$fixable"; } >> "$GITHUB_OUTPUT"
+    - name: Upload scan result
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.scan.outputs.name }}
+        path: |
+          ${{ steps.scan.outputs.dir }}/trivy.json
+          ${{ steps.scan.outputs.dir }}/meta.json
+        retention-days: 90
+        if-no-files-found: error
+    - name: Upload SARIF
+      if: github.event.repository.visibility == 'public'
+      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      with:
+        sarif_file: ${{ steps.scan.outputs.dir }}/trivy.sarif
+        category: ${{ steps.scan.outputs.name }}
+    - name: Fail on a fixable CRITICAL
+      shell: bash
+      env:
+        FIXABLE: ${{ steps.scan.outputs.fixable_critical }}
+      run: |
+        if (( FIXABLE > 0 )); then
+          echo "::error::$FIXABLE CRITICAL finding(s) with a fix available; see the job summary"
+          exit 1
+        fi
