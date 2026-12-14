@@ -1,4 +1,4 @@
-// Tests for the shared auto-merge workflows' guards beyond the merge step. Run: node --test tests/
+// Tests for the shared auto-merge workflows' guards beyond the merge step. Run: node --test tests/*.test.mjs
 // Each step's `run:` script runs here with fake gh and sleep; yq and jq are the real ones.
 import { test } from "node:test";
 import assert from "node:assert/strict";

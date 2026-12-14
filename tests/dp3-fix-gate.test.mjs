@@ -1,4 +1,4 @@
-// Tests for .github/scripts/dp3-fix-gate.mjs. Run: node --test tests/
+// Tests for .github/scripts/dp3-fix-gate.mjs. Run: node --test tests/*.test.mjs
 // The attack cases come from an adversarial review of the gate.
 import { test } from "node:test";
 import assert from "node:assert/strict";
