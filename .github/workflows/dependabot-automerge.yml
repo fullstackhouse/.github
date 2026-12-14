@@ -4,6 +4,7 @@
 # low-risk-only (default true): only a patch or minor bump of a GitHub Action or of a dev-only
 # dependency; majors and runtime dependencies wait for a human, and the weekly DP3 run lists bot
 # PRs older than 7 days. Libraries pass false: any update merges once their CI is green.
+# An Actions bump needs one passing check; any other update needs a passing build or test job.
 #
 # Every run first withdraws the approval and auto-merge this bot gave an earlier head; only a run
 # Dependabot itself triggered approves again. The repo ruleset requires one approval but no status
@@ -84,7 +85,7 @@ jobs:
         if: steps.gate.outputs.ok == 'true'
         env:
           SELF: ${{ github.workflow }}
-          LOW_RISK_ONLY: ${{ inputs.low-risk-only }}
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
         run: |
           sleep 60 # let the CI workflows register their checks
           for _ in $(seq 1 80); do
@@ -101,11 +102,11 @@ jobs:
             fi
             if jq -e 'length > 0 and all(.[]; .bucket != "pending")' <<<"$checks" >/dev/null; then
               jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
-              # A low-risk bump needs one passing check: an Actions bump in a repo whose CI is
-              # path-filtered starts no build at all. Any other update needs one of the repo's own
-              # build/test jobs to have run and passed, by job name: scanners and metadata jobs
-              # (spec-numbers, labels, a CI workflow's `changes` filter) build and test nothing.
-              if [[ "$LOW_RISK_ONLY" == true ]]; then
+              # An Actions bump needs one passing check: in a repo whose CI is path-filtered it
+              # starts no build at all. Any other update needs one of the repo's own build/test
+              # jobs to have run and passed, by job name: scanners and metadata jobs (spec-numbers,
+              # labels, a CI workflow's `changes` filter) build and test nothing.
+              if [[ "$ECOSYSTEM" == github_actions ]]; then
                 jq -e 'any(.[]; .bucket == "pass")' <<<"$checks" >/dev/null && exit 0
                 echo "::error::No check passed (all skipped); leaving it for a human."; exit 1
               fi
