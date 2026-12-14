@@ -84,6 +84,7 @@ jobs:
         if: steps.gate.outputs.ok == 'true'
         env:
           SELF: ${{ github.workflow }}
+          LOW_RISK_ONLY: ${{ inputs.low-risk-only }}
         run: |
           sleep 60 # let the CI workflows register their checks
           for _ in $(seq 1 80); do
@@ -100,9 +101,14 @@ jobs:
             fi
             if jq -e 'length > 0 and all(.[]; .bucket != "pending")' <<<"$checks" >/dev/null; then
               jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
-              # At least one of the repo's own build/test jobs must have run and passed, by job
-              # name: scanners and metadata jobs (spec-numbers, labels, preview cleanup, a CI
-              # workflow's `changes` filter) pass without building or testing anything.
+              # A low-risk bump needs one passing check: an Actions bump in a repo whose CI is
+              # path-filtered starts no build at all. Any other update needs one of the repo's own
+              # build/test jobs to have run and passed, by job name: scanners and metadata jobs
+              # (spec-numbers, labels, a CI workflow's `changes` filter) build and test nothing.
+              if [[ "$LOW_RISK_ONLY" == true ]]; then
+                jq -e 'any(.[]; .bucket == "pass")' <<<"$checks" >/dev/null && exit 0
+                echo "::error::No check passed (all skipped); leaving it for a human."; exit 1
+              fi
               if ! jq -e 'any(.[]; .bucket == "pass" and (.workflow // "") != ""
                     and (.name | test("test|build|e2e|lint|typecheck|quality|integration|regression|ci-ok"; "i"))
                     and ((.workflow + " " + .name)

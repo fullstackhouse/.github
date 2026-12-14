@@ -112,20 +112,28 @@ for (const file of ["dependabot-security-automerge.yml", "dp3-fix-automerge.yml"
       [SELF, { workflow: "release-commits", name: "check", bucket: "pass" }, { workflow: "Delete preview", name: "delete", bucket: "pass" }],
       [SELF, { workflow: "security", name: "security / result", bucket: "pass" }, { workflow: "", name: "Socket Security: Project Report", bucket: "pass" }],
       [SELF, { workflow: "CI", name: "test", bucket: "skipping" }, { workflow: "CI", name: "build", bucket: "skipping" }],
-    ]) assert.notEqual(run(wait(), { checks }).status, 0, JSON.stringify(checks));
+    ]) assert.notEqual(run(wait(), { checks, env: { LOW_RISK_ONLY: "false" } }).status, 0, JSON.stringify(checks));
   });
   test(`${file}: another auto-merge job still waiting is not waited for`, () => {
     const other = { workflow: "dependabot-automerge", name: "automerge / automerge", bucket: "pending" };
-    const r = run(wait(), { checks: [SELF, other, { workflow: "CI", name: "test", bucket: "pass" }] });
+    const r = run(wait(), { checks: [SELF, other, { workflow: "CI", name: "test", bucket: "pass" }], env: { LOW_RISK_ONLY: "false" } });
     assert.equal(r.status, 0, r.out);
   });
   test(`${file}: a passing build or test job counts`, () => {
     for (const name of ["test", "Test summary", "build (24.x)", "e2e", "lint, typecheck, build", "quality", "ephemeral-integration (1)", "postgres-regressions (1/2)", "ci-ok"]) {
-      const r = run(wait(), { checks: [SELF, { workflow: "CI", name, bucket: "pass" }, { workflow: "Spec Numbers", name: "spec-numbers", bucket: "pass" }] });
+      const r = run(wait(), { checks: [SELF, { workflow: "CI", name, bucket: "pass" }, { workflow: "Spec Numbers", name: "spec-numbers", bucket: "pass" }], env: { LOW_RISK_ONLY: "false" } });
       assert.equal(r.status, 0, `${name}: ${r.out}`);
     }
   });
 }
+
+test("dependabot-automerge.yml: a low-risk bump needs one passing check, not a build job", () => {
+  const wait = step("dependabot-automerge.yml", "Wait for the other checks to pass");
+  const actionsOnly = [SELF, { workflow: "security", name: "security / result", bucket: "pass" }, { workflow: "CI", name: "test", bucket: "skipping" }];
+  assert.equal(run(wait, { checks: actionsOnly, env: { LOW_RISK_ONLY: "true" } }).status, 0);
+  assert.notEqual(run(wait, { checks: actionsOnly, env: { LOW_RISK_ONLY: "false" } }).status, 0);
+  assert.notEqual(run(wait, { checks: [SELF, { workflow: "CI", name: "test", bucket: "skipping" }], env: { LOW_RISK_ONLY: "true" } }).status, 0);
+});
 
 // ---- A bot merge starts the push workflows GitHub skips for it (sentry-traced#27) ----
 const WF = {

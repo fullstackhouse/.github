@@ -134,8 +134,10 @@ jobs:
 
 By default only a patch or minor bump of a GitHub Action or a dev-only dependency; majors and
 runtime dependencies wait for a human, and the weekly DP3 run lists bot PRs older than 7 days.
-A library with its own test suite passes `low-risk-only: false` to merge any update once its
-CI is green.
+Those merge once every other check has finished, none failed and at least one passed. A library
+with its own test suite passes `low-risk-only: false` to merge any update; then, as for security
+updates, one of its own build or test jobs (by name) must have passed, so CI that skipped
+Dependabot, or runs outside GitHub Actions, leaves the PR for a human.
 
 ```yaml
 # .github/workflows/dependabot-automerge.yml
