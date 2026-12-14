@@ -1,0 +1,184 @@
+name: Dependabot security auto-merge
+
+# Contract: docs/security/dependabot-autofix.md (fsh-monorepo, DP3). Caller: see README.md.
+# Approves and squash-merges a grouped Dependabot *security* update once every other check
+# on the PR is green, if no package moves a major version. Anything else stays for a human.
+# The org ruleset requires one approval but no status checks, so this job waits for the
+# checks itself. It refuses when no other check ran, or when none of them actually
+# succeeded (skipped-by-path and third-party scanners like Socket don't count).
+# Needs repo settings "Allow auto-merge" and "Allow GitHub Actions to create and approve
+# pull requests".
+
+on:
+  workflow_call: # from a caller on pull_request, which also sets the concurrency group
+
+permissions: {} # the job grants only what it uses
+
+jobs:
+  automerge:
+    # Every run on a Dependabot PR withdraws; only a run Dependabot itself triggered (no human
+    # push) may approve and merge.
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest # github-runner: a few gh/jq calls, no build
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read # gh pr checks reads check runs; without it the list comes back empty
+      statuses: read
+      actions: write # --json workflow reads each check's workflow run; starting push workflows
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Withdraw the bot's earlier approval
+        # Every run, whoever pushed: an approval or auto-merge this bot gave an earlier head must
+        # not carry over to a later one (a recreate that adds a major, or a person's push).
+        shell: bash # -eo pipefail: a failed read fails the step instead of keeping the approval
+        run: |
+          enabled_by=$(gh pr view "$PR_URL" --json autoMergeRequest | jq -r '.autoMergeRequest.enabledBy.login // ""')
+          if [[ "$enabled_by" == github-actions* ]]; then
+            gh pr merge --disable-auto "$PR_URL"
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" |
+            jq -r '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED") | .id' |
+            while read -r id; do
+              gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews/$id/dismissals" \
+                -f message="New run; auto-merge checks this commit again." -f event=DISMISS >/dev/null
+            done
+
+      - id: meta
+        if: github.actor == 'dependabot[bot]' # fetch-metadata refuses other actors
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - id: gate
+        name: Only grouped security updates without a major bump
+        env:
+          GROUP: ${{ steps.meta.outputs.dependency-group }}
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          DEPS: ${{ steps.meta.outputs.dependency-names }}
+        run: |
+          echo "Group: ${GROUP:-none}; update type: ${UPDATE_TYPE:-unknown}; deps: $DEPS"
+          ok=true
+          if [[ "$GITHUB_ACTOR" != "dependabot[bot]" ]]; then
+            echo "Someone other than Dependabot pushed; leaving it for a human."; ok=false
+          elif [[ "$GROUP" != "security-updates" ]]; then
+            echo "Not the security-updates group; leaving it alone."; ok=false
+          elif [[ "$UPDATE_TYPE" == "version-update:semver-major" || -z "$UPDATE_TYPE" ]]; then
+            echo "::warning::A major (or unknown) bump; leaving it for a human."; ok=false
+          fi
+          echo "ok=$ok" >>"$GITHUB_OUTPUT"
+
+      - name: Wait for the other checks to pass
+        if: steps.gate.outputs.ok == 'true'
+        env:
+          SELF: ${{ github.workflow }}
+        run: |
+          sleep 60 # let the CI workflows register their checks
+          for _ in $(seq 1 110); do
+            # Exit 8 means "some checks pending"; anything else is an error worth seeing.
+            rc=0; checks=$(gh pr checks "$PR_URL" --json workflow,name,bucket 2>/tmp/checks.err) || rc=$?
+            if [[ $rc -ne 0 && $rc -ne 8 ]]; then
+              echo "::error::gh pr checks failed ($rc): $(cat /tmp/checks.err)"; exit 1
+            fi
+            checks=$(jq --arg self "$SELF" '[.[] | select(.workflow != $self and (.name | test("automerge"; "i") | not))]' <<<"${checks:-[]}")
+            if jq -e 'any(.[]; .bucket == "fail" or .bucket == "cancel")' <<<"$checks" >/dev/null; then
+              echo "::error::A check failed; leaving the PR for a human."
+              jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
+              exit 1
+            fi
+            if jq -e 'length > 0 and all(.[]; .bucket != "pending")' <<<"$checks" >/dev/null; then
+              jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
+              # At least one of the repo's own build/test jobs must have run and passed, by job
+              # name: scanners and metadata jobs (spec-numbers, labels, preview cleanup, a CI
+              # workflow's `changes` filter) pass without building or testing anything.
+              if ! jq -e 'any(.[]; .bucket == "pass" and (.workflow // "") != ""
+                    and (.name | test("test|build|e2e|lint|typecheck|quality|integration|regression|ci-ok"; "i"))
+                    and ((.workflow + " " + .name)
+                         | test("socket|dependabot|security|codeql|gitleaks|semgrep"; "i") | not))' <<<"$checks" >/dev/null; then
+                echo "::error::No build or test job of the repo itself passed (all skipped, external or scanners); leaving it for a human."
+                exit 1
+              fi
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::No CI checks finished in time (or the repo has no CI to gate on)."
+          exit 1
+
+      - name: Approve and merge
+        if: steps.gate.outputs.ok == 'true'
+        env:
+          SELF: ${{ github.workflow }}
+        run: |
+          head=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)
+          if [[ "$head" != "$HEAD_SHA" ]]; then # a re-run of an older run must not approve a newer head
+            echo "::error::The PR is at $head now, not the $HEAD_SHA this run checked; that head's own run decides."; exit 1
+          fi
+          gh pr review --approve "$PR_URL" --body "Security update, no major bump, CI green: auto-merging."
+          # --auto fails with "Pull request is in clean/unstable status" when the approval was the
+          # last thing missing (sentry-traced#16), and with "Auto merge is not allowed" on private
+          # repos whose plan has no auto-merge (a private repo on a plan without it): merge now instead, but only when
+          # GitHub calls the PR mergeable at the checked head and every other check has passed.
+          rc=0; out=$(gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL" 2>&1) || rc=$?
+          echo "$out"
+          if [[ $rc -eq 0 ]]; then exit 0; fi
+          if ! grep -qiE 'is in (clean|unstable) status|auto.?merge is not allowed' <<<"$out"; then exit 1; fi
+          pr=$(gh pr view "$PR_URL" --json mergeable,mergeStateStatus,headRefOid)
+          if ! jq -e --arg sha "$HEAD_SHA" '.mergeable == "MERGEABLE" and .headRefOid == $sha
+                and (.mergeStateStatus == "CLEAN" or .mergeStateStatus == "UNSTABLE")' <<<"$pr" >/dev/null; then
+            echo "::error::GitHub doesn't call the PR mergeable at $HEAD_SHA ($pr); leaving it for a human."; exit 1
+          fi
+          rc=0; checks=$(gh pr checks "$PR_URL" --json workflow,name,bucket) || rc=$? # 8: this job is pending
+          if [[ $rc -ne 0 && $rc -ne 8 ]]; then echo "::error::gh pr checks failed ($rc)"; exit 1; fi
+          if ! jq -e --arg self "$SELF" '[.[] | select(.workflow != $self and (.name | test("automerge"; "i") | not))]
+                | length > 0 and all(.[]; .bucket == "pass" or .bucket == "skipping") and any(.[]; .bucket == "pass")' <<<"$checks" >/dev/null; then
+            echo "::error::Not every other check has passed; leaving the PR for a human."; exit 1
+          fi
+          gh pr merge --squash --match-head-commit "$HEAD_SHA" "$PR_URL"
+
+      - name: Start the push workflows the merge skipped
+        # GitHub starts no workflow for a merge made with GITHUB_TOKEN, so the default branch's
+        # push workflows (deploys, releases) don't run for a bot merge (sentry-traced#27).
+        # Start the ones that would have run and allow workflow_dispatch; name the others.
+        if: steps.gate.outputs.ok == 'true'
+        shell: bash # -eo pipefail: a failed read warns instead of passing as "no push trigger"
+        run: |
+          for _ in $(seq 1 30); do
+            pr=$(gh pr view "$PR_URL" --json state,baseRefName,files)
+            [[ $(jq -r .state <<<"$pr") == MERGED ]] && break
+            sleep 20
+          done
+          if [[ $(jq -r .state <<<"$pr") != MERGED ]]; then
+            echo "::warning::Not merged within 10 minutes; push workflows won't start for this merge."; exit 0
+          fi
+          base=$(jq -r .baseRefName <<<"$pr")
+          files=$(jq -c '[.files[].path]' <<<"$pr")
+          list=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows?ref=$base" |
+              jq -r '.[] | select(.name | test("\\.ya?ml$")) | .path') ||
+            { echo "::warning::Could not list the workflows on $base; start its push workflows by hand."; exit 0; }
+          for path in $list; do
+            on=$(gh api -H "Accept: application/vnd.github.raw" "repos/$GITHUB_REPOSITORY/contents/$path?ref=$base" | yq -o=json '.on // {}') ||
+              { echo "::warning::Could not read $path; start it by hand if this merge should run it."; continue; }
+            verdict=$(jq -r --arg base "$base" --argjson files "$files" '
+              def re: "^" + (gsub("(?<c>[.+^$(){}|\\[\\]\\\\])"; "\\\(.c)") | gsub("\\*\\*/"; "\u0002") | gsub("\\*\\*"; "\u0001")
+                | gsub("\\*"; "[^/]*") | gsub("\\?"; ".") | gsub("\u0001"; ".*") | gsub("\u0002"; "(.*/)?")) + "$";
+              def hit($s): (if type == "string" then [.] else . end) | any(.[]; . as $g | $s | test($g | re));
+              (if type == "string" then {(.): null} elif type == "array" then (map({(.): null}) | add) else . end) as $on
+              | ($on.push // {}) as $p
+              | if ($on | has("push") | not) then "skip"
+                elif ($p | has("branches")) and ($p.branches | hit($base) | not) then "skip"
+                elif ($p | has("branches-ignore")) and ($p["branches-ignore"] | hit($base)) then "skip"
+                elif (($p | has("tags")) or ($p | has("tags-ignore"))) and ($p | has("branches") | not) and ($p | has("branches-ignore") | not) then "skip"
+                elif ($p | has("paths")) and (any($files[]; . as $f | $p.paths | hit($f)) | not) then "skip"
+                elif ($p | has("paths-ignore")) and (all($files[]; . as $f | $p["paths-ignore"] | hit($f))) then "skip"
+                elif ($on | has("workflow_dispatch")) then "run" else "no-dispatch" end' <<<"$on") ||
+              { echo "::warning::Could not read $path's triggers; start it by hand if this merge should run it."; continue; }
+            case $verdict in
+              run) gh workflow run "${path##*/}" --ref "$base" && echo "Started $path on $base" ||
+                     echo "::warning::Could not start $path; run it by hand." ;;
+              no-dispatch) echo "::warning::$path runs on push to $base but has no workflow_dispatch; it didn't run for this merge." ;;
+            esac
+          done

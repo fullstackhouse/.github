@@ -4,6 +4,9 @@ Shared GitHub Actions for Full Stack House repos. Public so any repo, public or 
 in any org, can call it. It holds workflow code only: no secrets, nothing client-specific.
 
 Pin every reference to a commit SHA; Dependabot's `github-actions` ecosystem keeps it current.
+One exception: FSH's own repos call the three auto-merge workflows below at `@main`, so a fix
+reaches every repo on its next run instead of needing a bump PR in each. They get no secrets,
+only the token the caller grants. A client's repo pins them to a SHA like everything else.
 
 ## Security gate: `.github/workflows/security-scan.yml`
 
@@ -64,22 +67,88 @@ and gets the results in code scanning too.
 All tools are pinned by checksum or image digest. `trivy-selftest.yml` proves the image scan
 fails on `node:18.0.0` and passes on distroless whenever the action changes.
 
-## Dependabot auto-merge: `.github/workflows/dependabot-automerge.yml`
+## Auto-merge for Dependabot and DP3 fix PRs
 
-Approves and auto-merges Dependabot PRs that bump a GitHub Action or a dev-only dependency
-by a patch or minor version, once the repo's required checks pass. Majors and runtime
-dependencies wait for a human; the weekly DP3 run lists bot PRs older than 7 days. Turn on
-"Allow auto-merge" in the repo settings.
+Three workflows approve and merge bot PRs that need no human thought. The rules live in
+FSH's DP3 contract (`docs/security/dependabot-autofix.md` in fsh-monorepo); `tests/` runs
+each step's real script against a fake `gh`. What all three share:
+
+- Every run first withdraws the approval and auto-merge this bot gave an earlier head, so a
+  later push (a recreate that adds a major, a person's commit) is judged afresh.
+- The repo ruleset needs one approval but no status checks, so the job waits for every other
+  check itself. Jobs named `*automerge*` (another of these workflows) aren't waited for.
+- It approves only the head it checked, then queues auto-merge, or merges directly when
+  GitHub refuses auto-merge but calls the PR mergeable with every other check green.
+- A `GITHUB_TOKEN` merge starts no `push` workflows, so after merging it starts the base
+  branch's push workflows that would have run (branch and path filters applied) and allow
+  `workflow_dispatch`, and warns about the ones that don't.
+
+Repo settings: "Allow auto-merge", and "Allow GitHub Actions to create and approve pull
+requests". The caller sets the trigger, the concurrency group and the token's permissions.
+
+### `dependabot-security-automerge.yml`: Dependabot's grouped security updates
+
+Merges the `security-updates` group when no package moves a major version and at least one
+of the repo's own build or test jobs passed (judged by name: test, build, e2e, lint,
+typecheck, quality, integration, regression, ci-ok).
+
+```yaml
+# .github/workflows/dependabot-security-automerge.yml
+name: Dependabot security auto-merge
+on: pull_request
+permissions: {}
+concurrency:
+  group: dependabot-security-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  automerge:
+    uses: fullstackhouse/.github/.github/workflows/dependabot-security-automerge.yml@main
+    permissions: { contents: write, pull-requests: write, checks: read, statuses: read, actions: write }
+```
+
+### `dp3-fix-automerge.yml`: the DP3 fix agent's PRs
+
+Merges a `fix(deps): patch Dependabot security alerts` PR when `.github/scripts/dp3-fix-gate.mjs`
+(checked out from the same commit as the workflow) finds only lockfile and plain-range override
+changes with no major move, and the repo's CI is green. Nothing from the PR is checked out.
+
+```yaml
+# .github/workflows/dp3-fix-automerge.yml
+name: DP3 fix PR auto-merge
+on:
+  pull_request_target: # runs the default branch's copy, so a PR can't change its own rules
+    types: [opened, synchronize, reopened, edited, labeled]
+permissions: {}
+concurrency:
+  group: dp3-fix-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  dp3:
+    uses: fullstackhouse/.github/.github/workflows/dp3-fix-automerge.yml@main
+    permissions: { contents: write, pull-requests: write, checks: read, statuses: read, actions: write }
+```
+
+### `dependabot-automerge.yml`: Dependabot's other PRs
+
+By default only a patch or minor bump of a GitHub Action or a dev-only dependency; majors and
+runtime dependencies wait for a human, and the weekly DP3 run lists bot PRs older than 7 days.
+A library with its own test suite passes `low-risk-only: false` to merge any update once its
+CI is green.
 
 ```yaml
 # .github/workflows/dependabot-automerge.yml
 name: dependabot-automerge
 on: pull_request
 permissions: {}
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   automerge:
-    uses: fullstackhouse/.github/.github/workflows/dependabot-automerge.yml@<sha> # main
-    permissions:
-      contents: write
-      pull-requests: write
+    uses: fullstackhouse/.github/.github/workflows/dependabot-automerge.yml@main
+    # with: { low-risk-only: false }   # libraries
+    permissions: { contents: write, pull-requests: write, checks: read, statuses: read, actions: write }
 ```
+
+A caller written before these permissions existed grants only `contents` and `pull-requests`;
+GitHub then refuses to start the job, so update the `permissions` line with the `uses:` line.
