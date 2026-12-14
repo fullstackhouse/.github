@@ -1,5 +1,5 @@
 // Tests for .github/scripts/dp3-fix-gate.mjs. Run: node --test tests/
-// The attack cases come from the adversarial review of fsh-monorepo#684.
+// The attack cases come from an adversarial review of the gate.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -275,7 +275,7 @@ test("an unreachable cycle of new packages is nobody's choice", () => {
   fail(p, /new package carrier/);
 });
 
-// ---- pnpm-lock overrides block (fsh-handbook#47) ----
+// ---- pnpm-lock overrides block ----
 const withOverrides = (lock, block) => lock.replace("\nimporters:", `\noverrides:\n${block}\n\nimporters:`);
 const ovLines = "  sprintf-js: ^1.1.3\n  '@babel/traverse@<7.23.2': '>=7.23.2'";
 const ovManifest = { "sprintf-js": "^1.1.3", "@babel/traverse@<7.23.2": ">=7.23.2" };

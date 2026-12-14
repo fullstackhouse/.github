@@ -87,7 +87,11 @@ jobs:
         run: |
           sleep 60 # let the CI workflows register their checks
           for _ in $(seq 1 80); do
-            checks=$(gh pr checks "$PR_URL" --json workflow,name,bucket 2>/dev/null || true)
+            # Exit 8 means "some checks pending"; anything else is an error worth seeing.
+            rc=0; checks=$(gh pr checks "$PR_URL" --json workflow,name,bucket 2>/tmp/checks.err) || rc=$?
+            if [[ $rc -ne 0 && $rc -ne 8 ]]; then
+              echo "::error::gh pr checks failed ($rc): $(cat /tmp/checks.err)"; exit 1
+            fi
             checks=$(jq --arg self "$SELF" '[.[] | select(.workflow != $self and (.name | test("automerge"; "i") | not))]' <<<"${checks:-[]}")
             if jq -e 'any(.[]; .bucket == "fail" or .bucket == "cancel")' <<<"$checks" >/dev/null; then
               echo "::error::A check failed; leaving the PR for a human."
@@ -96,6 +100,16 @@ jobs:
             fi
             if jq -e 'length > 0 and all(.[]; .bucket != "pending")' <<<"$checks" >/dev/null; then
               jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
+              # At least one of the repo's own build/test jobs must have run and passed, by job
+              # name: scanners and metadata jobs (spec-numbers, labels, preview cleanup, a CI
+              # workflow's `changes` filter) pass without building or testing anything.
+              if ! jq -e 'any(.[]; .bucket == "pass" and (.workflow // "") != ""
+                    and (.name | test("test|build|e2e|lint|typecheck|quality|integration|regression|ci-ok"; "i"))
+                    and ((.workflow + " " + .name)
+                         | test("socket|dependabot|security|codeql|gitleaks|semgrep"; "i") | not))' <<<"$checks" >/dev/null; then
+                echo "::error::No build or test job of the repo itself passed (all skipped, external or scanners); leaving it for a human."
+                exit 1
+              fi
               exit 0
             fi
             sleep 30
@@ -115,7 +129,7 @@ jobs:
           gh pr review --approve "$PR_URL" --body "CI is green; auto-merging this Dependabot update."
           # --auto fails with "Pull request is in clean/unstable status" when the approval was the
           # last thing missing (sentry-traced#16), and with "Auto merge is not allowed" on private
-          # repos whose plan has no auto-merge (a private repo on a plan without it): merge now instead, but only when
+          # repos whose plan has no auto-merge: merge now instead, but only when
           # GitHub calls the PR mergeable at the checked head and every other check has passed.
           rc=0; out=$(gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL" 2>&1) || rc=$?
           echo "$out"

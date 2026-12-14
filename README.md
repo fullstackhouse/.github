@@ -6,7 +6,9 @@ in any org, can call it. It holds workflow code only: no secrets, nothing client
 Pin every reference to a commit SHA; Dependabot's `github-actions` ecosystem keeps it current.
 One exception: FSH's own repos call the three auto-merge workflows below at `@main`, so a fix
 reaches every repo on its next run instead of needing a bump PR in each. They get no secrets,
-only the token the caller grants. A client's repo pins them to a SHA like everything else.
+but the token the caller grants can approve and merge PRs and start workflows, so whatever
+merges here runs with that power in each of those repos at once. A client's repo pins them to
+a SHA like everything else.
 
 ## Security gate: `.github/workflows/security-scan.yml`
 
@@ -152,3 +154,8 @@ jobs:
 
 A caller written before these permissions existed grants only `contents` and `pull-requests`;
 GitHub then refuses to start the job, so update the `permissions` line with the `uses:` line.
+This version approves only after every other check is green, so the approval is the last thing
+the PR needs and it merges directly. A repo whose merges must go through a merge queue (a
+Mergify `merge-queue` label, say) stays on its pinned SHA, whose early approval left auto-merge
+for its own job to hand to the queue. A repo with no CI now leaves every Dependabot PR for a
+human after about 40 minutes instead of merging it.

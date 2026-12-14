@@ -166,7 +166,7 @@ jobs:
           gh pr review --approve "$PR_URL" --body "DP3 fix: the gate passed${FLAG:+ (majors verified by the agents)}, CI green. Auto-merging."
           # --auto fails with "Pull request is in clean/unstable status" when the approval was the
           # last thing missing (sentry-traced#16), and with "Auto merge is not allowed" on private
-          # repos whose plan has no auto-merge (a private repo on a plan without it): merge now instead, but only when
+          # repos whose plan has no auto-merge: merge now instead, but only when
           # GitHub calls the PR mergeable at the checked head and every other check has passed.
           rc=0; out=$(gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_URL" 2>&1) || rc=$?
           echo "$out"

@@ -1,6 +1,6 @@
 // Tests for the merge step of the auto-merge workflow templates. Run: node --test tests/
 // GitHub refuses `gh pr merge --auto` with "Pull request is in unstable status" when the bot's
-// approval was the last thing the PR needed (sentry-traced#16, nested-safe-area#15). The step then
+// approval was the last thing the PR needed (sentry-traced#16, react-native-nested-safe-area#15). The step then
 // squash-merges directly, but only when GitHub calls the PR mergeable at the checked head and every
 // other check has passed. It runs here with a fake gh.
 import { test } from "node:test";

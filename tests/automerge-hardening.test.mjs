@@ -102,7 +102,7 @@ test("dp3-fix-automerge.yml: a failed read fails the withdraw step instead of ke
 
 // ---- A build or test job must pass, not just metadata jobs (Copilot: spec-numbers counted) ----
 const SELF = { workflow: "the automerge workflow", name: "automerge", bucket: "pending" };
-for (const file of ["dependabot-security-automerge.yml", "dp3-fix-automerge.yml"]) {
+for (const file of ["dependabot-security-automerge.yml", "dp3-fix-automerge.yml", "dependabot-automerge.yml"]) {
   const wait = () => step(file, "Wait for the other checks to pass");
   test(`${file}: metadata jobs alone don't count as the repo's CI`, () => {
     for (const checks of [
@@ -111,6 +111,7 @@ for (const file of ["dependabot-security-automerge.yml", "dp3-fix-automerge.yml"
       [SELF, { workflow: "CI", name: "changes", bucket: "pass" }, { workflow: "CI", name: "test", bucket: "skipping" }],
       [SELF, { workflow: "release-commits", name: "check", bucket: "pass" }, { workflow: "Delete preview", name: "delete", bucket: "pass" }],
       [SELF, { workflow: "security", name: "security / result", bucket: "pass" }, { workflow: "", name: "Socket Security: Project Report", bucket: "pass" }],
+      [SELF, { workflow: "CI", name: "test", bucket: "skipping" }, { workflow: "CI", name: "build", bucket: "skipping" }],
     ]) assert.notEqual(run(wait(), { checks }).status, 0, JSON.stringify(checks));
   });
   test(`${file}: another auto-merge job still waiting is not waited for`, () => {
