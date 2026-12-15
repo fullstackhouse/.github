@@ -4,11 +4,12 @@ Shared GitHub Actions for Full Stack House repos. Public so any repo, public or 
 in any org, can call it. It holds workflow code only: no secrets, nothing client-specific.
 
 Pin every reference to a commit SHA; Dependabot's `github-actions` ecosystem keeps it current.
-One exception: FSH's own repos call the three auto-merge workflows below at `@main`, so a fix
+One exception: every repo calls the three auto-merge workflows below at `@main`, so a fix
 reaches every repo on its next run instead of needing a bump PR in each. They get no secrets,
 but the token the caller grants can approve and merge PRs and start workflows, so whatever
-merges here runs with that power in each of those repos at once. A client's repo pins them to
-a SHA like everything else.
+merges here runs with that power in all of those repos at once. That is why this repo's main
+branch dismisses an approval when someone pushes after it, and needs the last push approved by
+someone else. A client org that allows only selected actions must allow `fullstackhouse/.github/*`.
 
 ## Security gate: `.github/workflows/security-scan.yml`
 
