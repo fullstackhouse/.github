@@ -84,9 +84,12 @@ each step's real script against a fake `gh`. What all three share:
 - Every run first withdraws the approval and auto-merge this bot gave an earlier head, so a
   later push (a recreate that adds a major, a person's commit) is judged afresh.
 - The repo ruleset needs one approval but no status checks, so the job waits for every other
-  check itself. Jobs named `*automerge*` (another of these workflows) aren't waited for.
+  check itself. Jobs named `*automerge*` (another of these workflows) aren't waited for. The
+  wait ends by a deadline that leaves room inside `timeout-minutes` to approve, merge and start
+  the push workflows; a failed `gh pr checks` read is retried, and the 4th in a row fails the job.
 - It approves only the head it checked, then queues auto-merge, or merges directly when
-  GitHub refuses auto-merge but calls the PR mergeable with every other check green.
+  GitHub refuses auto-merge but calls the PR mergeable with every other check green. If a push
+  lands while it approves, it dismisses its approval and stops; the new head's run decides.
 - A `GITHUB_TOKEN` merge starts no `push` workflows, so after merging it starts the base
   branch's push workflows that would have run (branch and path filters applied) and allow
   `workflow_dispatch`, and warns about the ones that don't.
@@ -138,11 +141,12 @@ jobs:
 
 ### `dependabot-automerge.yml`: Dependabot's other PRs
 
-By default only a patch or minor bump of a GitHub Action or a dev-only dependency; majors and
-runtime dependencies wait for a human, and the weekly DP3 run lists bot PRs older than 7 days.
-A library with its own test suite passes `low-risk-only: false` to merge any update. An Actions
-bump merges once every other check has finished, none failed and at least one passed (CI that
-filters by path may run nothing for it). Any other update also needs one of the repo's own build
+By default only a patch or minor bump of a GitHub Action or a dev-only dependency; majors,
+updates whose type Dependabot didn't report, and runtime dependencies wait for a human, and the
+weekly DP3 run lists bot PRs older than 7 days. A library with its own test suite passes
+`low-risk-only: false` to merge any update. A patch or minor Actions bump merges once every other
+check has finished, none failed and at least one passed (CI that filters by path may run nothing
+for it). Any other update, a major Actions bump included, also needs one of the repo's own build
 or test jobs (by name, as for security updates) to have passed, so CI that skipped Dependabot, or
 runs outside GitHub Actions, leaves the PR for a human.
 

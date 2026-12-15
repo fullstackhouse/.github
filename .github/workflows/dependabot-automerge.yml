@@ -2,9 +2,10 @@
 # (security roadmap DP3 / A34: bot PRs must not go stale).
 #
 # low-risk-only (default true): only a patch or minor bump of a GitHub Action or of a dev-only
-# dependency; majors and runtime dependencies wait for a human, and the weekly DP3 run lists bot
-# PRs older than 7 days. Libraries pass false: any update merges once their CI is green.
-# An Actions bump needs one passing check; any other update needs a passing build or test job.
+# dependency; majors, unknown update types and runtime dependencies wait for a human, and the
+# weekly DP3 run lists bot PRs older than 7 days. Libraries pass false: any update merges once
+# their CI is green. A patch/minor Actions bump needs one passing check; any other update needs a
+# passing build or test job.
 #
 # Every run first withdraws the approval and auto-merge this bot gave an earlier head; only a run
 # Dependabot itself triggered approves again. The repo ruleset requires one approval but no status
@@ -29,7 +30,7 @@ jobs:
     # push) may approve and merge.
     if: github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest # github-runner: gh/jq calls, no checkout
-    timeout-minutes: 45
+    timeout-minutes: 55
     permissions:
       contents: write
       pull-requests: write
@@ -74,9 +75,11 @@ jobs:
         run: |
           echo "Updates: $DEPS ($ECOSYSTEM, $DEP_TYPE, ${UPDATE_TYPE:-unknown})"
           ok=true
-          if [[ "$LOW_RISK_ONLY" == true ]] && { [[ "$UPDATE_TYPE" == "version-update:semver-major" ]] ||
+          # An update type fetch-metadata couldn't tell (empty) is not low-risk.
+          if [[ "$LOW_RISK_ONLY" == true ]] && {
+               [[ "$UPDATE_TYPE" != version-update:semver-patch && "$UPDATE_TYPE" != version-update:semver-minor ]] ||
                [[ "$ECOSYSTEM" != github_actions && "$DEP_TYPE" != direct:development ]]; }; then
-            echo "Not a patch/minor bump of an Action or a dev-only dependency; the weekly DP3 run lists it after 7 days."
+            echo "Not a known patch/minor bump of an Action or a dev-only dependency; the weekly DP3 run lists it after 7 days."
             ok=false
           fi
           echo "ok=$ok" >>"$GITHUB_OUTPUT"
@@ -86,14 +89,24 @@ jobs:
         env:
           SELF: ${{ github.workflow }}
           ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
         run: |
+          # Waits 40 of the job's 55 minutes: the rest is room to approve, merge and start the
+          # push workflows (whose wait for the merge ends after 10 minutes).
+          deadline=$(( $(date +%s) + 40 * 60 ))
           sleep 60 # let the CI workflows register their checks
-          for _ in $(seq 1 80); do
-            # Exit 8 means "some checks pending"; anything else is an error worth seeing.
+          failed=0
+          while (( $(date +%s) < deadline )); do
+            # Exit 8 means "some checks pending". Any other is an error: a blip (a 502, a rate limit)
+            # is retried, and the 4th failure in a row fails the step with gh's message.
             rc=0; checks=$(gh pr checks "$PR_URL" --json workflow,name,bucket 2>/tmp/checks.err) || rc=$?
             if [[ $rc -ne 0 && $rc -ne 8 ]]; then
-              echo "::error::gh pr checks failed ($rc): $(cat /tmp/checks.err)"; exit 1
+              if (( ++failed > 3 )); then
+                echo "::error::gh pr checks failed $failed times in a row ($rc): $(cat /tmp/checks.err)"; exit 1
+              fi
+              echo "::warning::gh pr checks failed ($rc); retrying: $(cat /tmp/checks.err)"; sleep 30; continue
             fi
+            failed=0
             checks=$(jq --arg self "$SELF" '[.[] | select(.workflow != $self and (.name | test("automerge"; "i") | not))]' <<<"${checks:-[]}")
             if jq -e 'any(.[]; .bucket == "fail" or .bucket == "cancel")' <<<"$checks" >/dev/null; then
               echo "::error::A check failed; leaving the PR for a human."
@@ -102,11 +115,13 @@ jobs:
             fi
             if jq -e 'length > 0 and all(.[]; .bucket != "pending")' <<<"$checks" >/dev/null; then
               jq -r '.[] | "\(.bucket)\t\(.workflow) / \(.name)"' <<<"$checks"
-              # An Actions bump needs one passing check: in a repo whose CI is path-filtered it
-              # starts no build at all. Any other update needs one of the repo's own build/test
-              # jobs to have run and passed, by job name: scanners and metadata jobs (spec-numbers,
-              # labels, a CI workflow's `changes` filter) build and test nothing.
-              if [[ "$ECOSYSTEM" == github_actions ]]; then
+              # A patch/minor Actions bump needs one passing check: in a repo whose CI is path-filtered
+              # it starts no build at all. A major Actions bump (libraries merge those) and any other
+              # update need one of the repo's own build/test jobs to have run and passed, by job name:
+              # scanners and metadata jobs (spec-numbers, labels, a CI workflow's `changes` filter)
+              # build and test nothing.
+              if [[ "$ECOSYSTEM" == github_actions &&
+                    ( "$UPDATE_TYPE" == version-update:semver-patch || "$UPDATE_TYPE" == version-update:semver-minor ) ]]; then
                 jq -e 'any(.[]; .bucket == "pass")' <<<"$checks" >/dev/null && exit 0
                 echo "::error::No check passed (all skipped); leaving it for a human."; exit 1
               fi
@@ -121,7 +136,7 @@ jobs:
             fi
             sleep 30
           done
-          echo "::error::No CI checks finished in time (or the repo has no CI to gate on)."
+          echo "::error::No CI checks finished within 40 minutes (or the repo has no CI to gate on)."
           exit 1
 
       - name: Approve and merge
@@ -134,6 +149,18 @@ jobs:
             echo "::error::The PR is at $head now, not the $HEAD_SHA this run checked; that head's own run decides."; exit 1
           fi
           gh pr review --approve "$PR_URL" --body "CI is green; auto-merging this Dependabot update."
+          # A push between the read above and the approval leaves the approval on a head no run checked.
+          head=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)
+          if [[ "$head" != "$HEAD_SHA" ]]; then
+            echo "::error::The PR moved to $head while this run approved $HEAD_SHA; withdrawing the approval. That head's own run decides."
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+              --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED") | .id')
+            for id in $ids; do
+              gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews/$id/dismissals" \
+                -f message="The PR moved while this run approved it; its new head is checked afresh." -f event=DISMISS >/dev/null
+            done
+            exit 1
+          fi
           # --auto fails with "Pull request is in clean/unstable status" when the approval was the
           # last thing missing (sentry-traced#16), and with "Auto merge is not allowed" on private
           # repos whose plan has no auto-merge: merge now instead, but only when
@@ -162,9 +189,11 @@ jobs:
         if: steps.gate.outputs.ok == 'true'
         shell: bash # -eo pipefail: a failed read warns instead of passing as "no push trigger"
         run: |
-          for _ in $(seq 1 30); do
+          deadline=$(( $(date +%s) + 10 * 60 ))
+          while :; do
             pr=$(gh pr view "$PR_URL" --json state,baseRefName,files)
             [[ $(jq -r .state <<<"$pr") == MERGED ]] && break
+            (( $(date +%s) < deadline )) || break
             sleep 20
           done
           if [[ $(jq -r .state <<<"$pr") != MERGED ]]; then
