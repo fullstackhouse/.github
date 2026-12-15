@@ -4,3 +4,8 @@ self-hosted-runner:
   labels:
     - blacksmith-2vcpu-ubuntu-2404
     - blacksmith-2vcpu-ubuntu-2404-arm
+paths:
+  .github/workflows/dp3-fix-automerge.yml:
+    ignore:
+      # Documented job-context property (the called workflow's own commit) actionlint predates.
+      - 'property "workflow_sha" is not defined'
