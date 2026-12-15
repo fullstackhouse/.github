@@ -4,15 +4,17 @@ Shared GitHub Actions for Full Stack House repos. Public so any repo, public or 
 in any org, can call it. It holds workflow code only: no secrets, nothing client-specific.
 
 Pin every reference to a commit SHA; Dependabot's `github-actions` ecosystem keeps it current.
-One exception: every repo calls the three auto-merge workflows below at `@main` (but see the
-merge-queue note under them), so a fix reaches every repo on its next run instead of needing a bump PR in each. They get no secrets,
-but the token the caller grants can approve and merge PRs and start workflows, so whatever
-merges here runs with that power in all of those repos at once. That is why this repo's main
-branch dismisses an approval when someone pushes after it, and needs the last push approved by
-someone else. A client org that allows only selected actions and reusable workflows lists each
-workflow it calls (`fullstackhouse/.github/.github/workflows/<file>.yml@*`) and the actions they
-use: `dependabot/fetch-metadata@*`, and `actions/checkout@*` unless GitHub-created actions are
-allowed.
+One exception: every repo calls the three auto-merge workflows below at `@main`, so a fix
+reaches every repo on its next run instead of needing a bump PR in each. (A repo whose merges go
+through a merge queue keeps `dependabot-automerge.yml` on its old pinned SHA: see the end of that
+section.) They get no secrets, but the token the caller grants can approve and merge PRs and
+start workflows, so whatever merges here runs with that power in all of those repos at once. So
+this repo's `main` dismisses an approval when someone pushes after it and needs the last push
+approved by someone else; admins can bypass that, so an admin merge here needs the same care.
+A client org that allows only selected actions and reusable workflows lists, for the auto-merge
+workflows, each one it calls (`fullstackhouse/.github/.github/workflows/<file>.yml@*`) and the
+actions they use: `dependabot/fetch-metadata@*`, and `actions/checkout@*` unless GitHub-created
+actions are allowed.
 
 ## Security gate: `.github/workflows/security-scan.yml`
 
