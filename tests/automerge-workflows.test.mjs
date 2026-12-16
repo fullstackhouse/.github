@@ -32,24 +32,29 @@ const SELF = "the automerge workflow";
 const passing = [{ workflow: SELF, name: "automerge", bucket: "pending" }, { workflow: "CI", name: "test", bucket: "pass" }];
 
 // auto: stderr of `gh pr merge --auto` ("" = it worked); view: `gh pr view --json` answer;
-// checks: `gh pr checks --json` answer. Returns the gh calls made and the exit code.
-function run(file, { auto = "", view = { mergeable: "MERGEABLE", mergeStateStatus: "UNSTABLE", headRefOid: "abc123" }, checks = passing } = {}) {
+// checks: `gh pr checks --json` answer; moved: the head `gh pr view` reports once the bot has
+// approved (a push landed meanwhile); reviews: the PR's reviews. Returns the gh calls made and the exit code.
+function run(file, { auto = "", view = { mergeable: "MERGEABLE", mergeStateStatus: "UNSTABLE", headRefOid: "abc123" }, checks = passing, moved = "", reviews = [] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "automerge-"));
   const log = join(dir, "calls.log");
   writeFileSync(join(dir, "gh"), `#!/bin/bash
 echo "$*" >>${JSON.stringify(log)}
 case "$1 $2" in
   "pr merge") if [[ " $* " == *" --auto "* && -n "$FAKE_AUTO" ]]; then echo "$FAKE_AUTO" >&2; exit 1; fi ;;
-  "pr view") if [[ " $* " == *" --jq "* ]]; then jq -r "\${@: -1}" <<<"$FAKE_VIEW"; else echo "$FAKE_VIEW"; fi ;;
+  "pr review") touch ${JSON.stringify(join(dir, "approved"))} ;;
+  "pr view") view=$FAKE_VIEW; [[ -n "$FAKE_MOVED" && -f ${JSON.stringify(join(dir, "approved"))} ]] && view=$(jq -c --arg h "$FAKE_MOVED" '.headRefOid = $h' <<<"$view")
+    if [[ " $* " == *" --jq "* ]]; then jq -r "\${@: -1}" <<<"$view"; else echo "$view"; fi ;;
   "pr checks") echo "$FAKE_CHECKS"; jq -e 'any(.[]; .bucket == "pending")' <<<"$FAKE_CHECKS" >/dev/null && exit 8 ;;
+  "api --paginate") [[ "$*" == *"/reviews --jq "* ]] && jq -r "\${@: -1}" <<<"$FAKE_REVIEWS" ;;
 esac
 exit 0
 `, { mode: 0o755 });
   try {
     const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", mergeScript(file)], {
       encoding: "utf8",
-      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, PR_URL: "https://github.com/o/r/pull/1", HEAD_SHA: "abc123", SELF,
-        FAKE_AUTO: auto, FAKE_VIEW: JSON.stringify(view), FAKE_CHECKS: JSON.stringify(checks) },
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, PR_URL: "https://github.com/o/r/pull/1", PR_NUMBER: "1", HEAD_SHA: "abc123",
+        GITHUB_REPOSITORY: "o/r", SELF, FAKE_AUTO: auto, FAKE_VIEW: JSON.stringify(view), FAKE_CHECKS: JSON.stringify(checks),
+        FAKE_MOVED: moved, FAKE_REVIEWS: JSON.stringify(reviews) },
     });
     let calls = [];
     try { calls = readFileSync(log, "utf8").trim().split("\n"); } catch {}
@@ -74,6 +79,16 @@ for (const file of TEMPLATES) {
     const r = run(file, { view: { mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", headRefOid: "def456" } });
     assert.notEqual(r.status, 0, r.out);
     assert.equal(r.calls.some((c) => c.startsWith("pr review") || c.startsWith("pr merge")), false, r.calls.join("\n"));
+  });
+  test(`${file}: a push landing while it approves takes the approval back and merges nothing`, () => {
+    const reviews = [{ id: 7, user: { login: "github-actions[bot]" }, state: "APPROVED" }, { id: 8, user: { login: "someone" }, state: "APPROVED" },
+      { id: 9, user: { login: "github-actions[bot]" }, state: "DISMISSED" }];
+    const r = run(file, { moved: "def456", reviews });
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(r.out, /moved to def456 while this run approved abc123/);
+    assert.ok(r.calls.some((c) => c.startsWith("pr review --approve")), r.calls.join("\n"));
+    assert.deepEqual(r.calls.filter((c) => c.includes("dismissals")).map((c) => c.match(/reviews\/(\d+)/)[1]), ["7"]);
+    assert.equal(r.calls.some((c) => c.startsWith("pr merge")), false, r.calls.join("\n"));
   });
   test(`${file}: "unstable status" with GitHub's go and every check green merges directly`, () => {
     for (const status of ["UNSTABLE", "CLEAN"]) {

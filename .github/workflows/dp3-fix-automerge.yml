@@ -63,7 +63,7 @@ jobs:
       github.event.pull_request.title == 'fix(deps): patch Dependabot security alerts'
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest # github-runner: gh/jq/node calls, no build
-    timeout-minutes: 150
+    timeout-minutes: 150 # fix PRs run the full suite: the checks get up to 130 minutes
     permissions:
       contents: write # merging
       pull-requests: write
@@ -121,13 +121,22 @@ jobs:
         env:
           SELF: ${{ github.workflow }}
         run: |
+          # Waits 130 of the job's 150 minutes: the rest is room to approve, merge and start the
+          # push workflows (whose wait for the merge ends after 10 minutes).
+          deadline=$(( $(date +%s) + 130 * 60 ))
           sleep 60 # let the CI workflows register their checks
-          for _ in $(seq 1 260); do # fix PRs run the full suite; allow ~2 h
-            # Exit 8 means "some checks pending"; anything else is an error worth seeing.
+          failed=0
+          while (( $(date +%s) < deadline )); do
+            # Exit 8 means "some checks pending". Any other is an error: a blip (a 502, a rate limit)
+            # is retried, and the 4th failure in a row fails the step with gh's message.
             rc=0; checks=$(gh pr checks "$PR_URL" --json workflow,name,bucket 2>/tmp/checks.err) || rc=$?
             if [[ $rc -ne 0 && $rc -ne 8 ]]; then
-              echo "::error::gh pr checks failed ($rc): $(cat /tmp/checks.err)"; exit 1
+              if (( ++failed > 3 )); then
+                echo "::error::gh pr checks failed $failed times in a row ($rc): $(cat /tmp/checks.err)"; exit 1
+              fi
+              echo "::warning::gh pr checks failed ($rc); retrying: $(cat /tmp/checks.err)"; sleep 30; continue
             fi
+            failed=0
             checks=$(jq --arg self "$SELF" '[.[] | select(.workflow != $self and (.name | test("automerge"; "i") | not))]' <<<"${checks:-[]}")
             if jq -e 'any(.[]; .bucket == "fail" or .bucket == "cancel")' <<<"$checks" >/dev/null; then
               echo "::error::A check failed; leaving the PR for the Lead."
@@ -150,7 +159,7 @@ jobs:
             fi
             sleep 30
           done
-          echo "::error::No CI checks finished in time (or the repo has no CI to gate on)."
+          echo "::error::No CI checks finished within 130 minutes (or the repo has no CI to gate on)."
           exit 1
 
       - name: Approve and merge
@@ -164,6 +173,18 @@ jobs:
             echo "::error::The PR is at $head now, not the $HEAD_SHA this run checked; that head's own run decides."; exit 1
           fi
           gh pr review --approve "$PR_URL" --body "DP3 fix: the gate passed${FLAG:+ (majors verified by the agents)}, CI green. Auto-merging."
+          # A push between the read above and the approval leaves the approval on a head no run checked.
+          head=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)
+          if [[ "$head" != "$HEAD_SHA" ]]; then
+            echo "::error::The PR moved to $head while this run approved $HEAD_SHA; withdrawing the approval. That head's own run decides."
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+              --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED") | .id')
+            for id in $ids; do
+              gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews/$id/dismissals" \
+                -f message="The PR moved while this run approved it; its new head is checked afresh." -f event=DISMISS >/dev/null
+            done
+            exit 1
+          fi
           # --auto fails with "Pull request is in clean/unstable status" when the approval was the
           # last thing missing (sentry-traced#16), and with "Auto merge is not allowed" on private
           # repos whose plan has no auto-merge: merge now instead, but only when
@@ -192,9 +213,11 @@ jobs:
         if: steps.gate.outputs.ok == 'true'
         shell: bash # -eo pipefail: a failed read warns instead of passing as "no push trigger"
         run: |
-          for _ in $(seq 1 30); do
+          deadline=$(( $(date +%s) + 10 * 60 ))
+          while :; do
             pr=$(gh pr view "$PR_URL" --json state,baseRefName,files)
             [[ $(jq -r .state <<<"$pr") == MERGED ]] && break
+            (( $(date +%s) < deadline )) || break
             sleep 20
           done
           if [[ $(jq -r .state <<<"$pr") != MERGED ]]; then
