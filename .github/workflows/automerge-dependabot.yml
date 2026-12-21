@@ -1,0 +1,14 @@
+# Merges this repo's own patch/minor Dependabot bumps of GitHub Actions once every other check is
+# green (owner, 2026-12-21, ask A9). Calls the shared workflow from `main`, so a PR can't change
+# the rules it is judged by. Majors and anything touching the workflows' logic still wait for the
+# owner.
+name: automerge-dependabot
+on: pull_request
+permissions: {}
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  automerge:
+    uses: fullstackhouse/.github/.github/workflows/dependabot-automerge.yml@main
+    permissions: { contents: write, pull-requests: write, checks: read, statuses: read, actions: write }
